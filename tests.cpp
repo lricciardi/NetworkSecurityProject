@@ -1,12 +1,7 @@
 // tests.cpp - quick tests for the banking/message part. run with: make test
+#include "utils.h"
+#include "ssh.h"
 #include "bank.h"
-#include "channel.h"
-#include "handshake.h"
-#include "hmac.h"
-#include "net.h"
-#include "protocol.h"
-#include "session.h"
-#include "sha256.h"
 #include <csignal>
 #include <cstdio>
 #include <iostream>

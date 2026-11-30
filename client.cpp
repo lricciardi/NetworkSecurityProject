@@ -1,10 +1,9 @@
 // client.cpp - the ATM client
 //
 // usage: ./client [host] [port]
-#include "channel.h"
-#include "handshake.h"
-#include "net.h"
-#include "protocol.h"
+#include "utils.h"
+#include "ssh.h"
+#include "bank.h"
 #include <csignal>
 #include <iostream>
 #include <unistd.h>

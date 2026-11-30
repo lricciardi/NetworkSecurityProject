@@ -1,8 +1,11 @@
-// bank.h - the bank's account "database" (a text file) and the actual operations
 #pragma once
-#include "common.h"
 #include <map>
 #include <mutex>
+#include "utils.h"
+#include "ssh.h"
+
+// ----------------------------------------------------------------------------
+// bank: the bank's account "database" (a text file) and the actual operations
 
 enum class LoginResult { OK, BAD_CREDENTIALS, LOCKED };
 enum class TxnResult { OK, NO_ACCOUNT, BAD_AMOUNT, INSUFFICIENT_FUNDS, OVER_LIMIT };
@@ -41,3 +44,14 @@ private:
 };
 
 Bytes hash_pin(const Bytes& salt, const std::string& pin);
+
+// ----------------------------------------------------------------------------
+// session: server side logic for one connected ATM
+
+// Runs one whole session on an already accepted socket: handshake, then the
+// request/response loop. Closes fd when done.
+void handle_client(int fd, Bank& bank);
+
+// Turns one request into one response. Split out from handle_client so it's easy to test.
+// logged_in_account is "" until LOGIN works.
+Message process_request(const Message& req, Bank& bank, std::string& logged_in_account);

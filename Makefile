@@ -1,7 +1,7 @@
 CXX = g++
 CXXFLAGS = -std=c++17 -Wall -Wextra -O2 -pthread
 
-COMMON = sha256.o hmac.o rng.o net.o cipher.o handshake.o protocol.o channel.o bank.o session.o
+COMMON = utils.o ssh.o bank.o
 
 all: bank_server client tests
 
