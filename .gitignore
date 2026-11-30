@@ -1,0 +1,5 @@
+*.o
+bank_server
+client
+tests
+accounts.txt*
