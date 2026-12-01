@@ -1,6 +1,9 @@
 // client.cpp - the ATM client
 //
-// usage: ./client [host] [port]
+// usage: ./client [host] [port] [bank public key file]
+//
+// The ATM needs bank_public.key (made by the server the first time it runs)
+// so it can check it's talking to the real bank.
 #include "utils.h"
 #include "ssh.h"
 #include "bank.h"
@@ -36,6 +39,16 @@ int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     std::string host = argc > 1 ? argv[1] : "127.0.0.1";
     int port = argc > 2 ? std::stoi(argv[2]) : 5555;
+    std::string key_file = argc > 3 ? argv[3] : "bank_public.key";
+
+    Point bank_pub;
+    try {
+        bank_pub = load_public_key(key_file);
+    } catch (std::exception& e) {
+        std::cerr << "Can't load the bank's public key (" << key_file << "): " << e.what() << "\n"
+                  << "Run the server once to make it, then copy it next to the ATM.\n";
+        return 1;
+    }
 
     int fd;
     try {
@@ -46,9 +59,9 @@ int main(int argc, char** argv) {
     }
 
     try {
-        Bytes master = client_handshake(fd);
+        Bytes master = client_handshake(fd, bank_pub);
         SecureChannel ch(fd, master, /*is_client=*/true);
-        std::cout << "Secure connection to bank established.\n";
+        std::cout << "Bank identity verified, secure connection established.\n";
 
         // login
         Message resp;
@@ -93,6 +106,8 @@ int main(int argc, char** argv) {
                 std::cout << "  Pick 1-4.\n";
             }
         }
+    } catch (HandshakeError& e) {
+        std::cerr << "Handshake failed: " << e.what() << "\n";
     } catch (ChannelError& e) {
         std::cerr << "Security error: " << e.what() << "\n";
     } catch (std::exception& e) {

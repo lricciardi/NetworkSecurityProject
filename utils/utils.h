@@ -5,8 +5,8 @@
 #include <stdexcept>
 #include <memory>
 
-// ----------------------------------------------------------------------------
-// common: small shared helpers used everywhere
+// ===== common =====
+// small shared helpers used everywhere
 
 using Bytes = std::vector<uint8_t>;
 
@@ -46,35 +46,30 @@ inline Bytes from_hex(const std::string& s) {
     return out;
 }
 
-// ----------------------------------------------------------------------------
-// sha256: our own SHA-256 (FIPS 180-4), no outside crypto libraries
+// ===== sha256 =====
+// our own SHA-256 (FIPS 180-4), no outside crypto libraries
 
 Bytes sha256(const Bytes& data);
 
-// ----------------------------------------------------------------------------
-// hmac: HMAC-SHA256 (RFC 2104) on top of our sha256
+// ===== hmac =====
+// HMAC-SHA256 (RFC 2104) on top of our sha256
 
 Bytes hmac_sha256(const Bytes& key, const Bytes& msg);
 
 // compares two tags without stopping early, so timing doesn't leak how many bytes matched
 bool constant_time_equal(const Bytes& a, const Bytes& b);
 
-// ----------------------------------------------------------------------------
-// rng: our own random number generator (hash based DRBG)
+// ===== rng =====
+// our own random number generator (hash based DRBG)
 
 // Returns n random bytes. Thread safe (server handles clients on separate threads).
 Bytes random_bytes(size_t n);
 
-// ----------------------------------------------------------------------------
-// cipher: the spot where our symmetric cipher plugs into the channel
+// ===== cipher =====
+// the spot where our symmetric cipher plugs into the channel
 //
 // The channel doesn't care which cipher we use, it just calls encrypt/decrypt.
-// Right now make_cipher() returns a placeholder that does NOTHING (plaintext on the wire),
-// so the banking part could be built and tested before the real cipher was done.
-//
-// TODO(team): write a class like  class DESCipher : public Cipher { ... }
-// (DES in CBC mode with a random IV prepended to the ciphertext is the easy option)
-// and change make_cipher() in utils.cpp to return it. Nothing else has to change.
+// make_cipher() returns our AES-256 (CBC, random IV), see aes.h
 
 class Cipher {
 public:
@@ -84,5 +79,5 @@ public:
 };
 
 // key is 32 bytes coming from the key derivation in the channel section of ssh.cpp.
-// use as many bytes as the cipher needs (DES only needs 8).
+// AES-256 uses all 32 bytes.
 std::unique_ptr<Cipher> make_cipher(const Bytes& key);

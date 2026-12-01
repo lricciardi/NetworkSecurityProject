@@ -7,8 +7,7 @@
 #include <unistd.h>
 #include "bank.h"
 
-// ----------------------------------------------------------------------------
-// bank
+// ===== bank =====
 //
 // File format (one account per line):
 //     <account id> <salt hex> <pin hash hex> <balance in cents> <failed attempts>
@@ -134,8 +133,7 @@ TxnResult Bank::withdraw(const std::string& id, int64_t amount, int64_t& new_bal
     return TxnResult::OK;
 }
 
-// ----------------------------------------------------------------------------
-// session
+// ===== session =====
 
 static Message ok_msg(const std::string& text) {
     Message m;
@@ -212,9 +210,9 @@ Message process_request(const Message& req, Bank& bank, std::string& acct) {
     return error_msg("unknown operation");
 }
 
-void handle_client(int fd, Bank& bank) {
+void handle_client(int fd, Bank& bank, const EccKeyPair& bank_key) {
     try {
-        Bytes master = server_handshake(fd);
+        Bytes master = server_handshake(fd, bank_key);
         SecureChannel ch(fd, master, /*is_client=*/false);
         std::string acct;
         while (true) {

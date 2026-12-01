@@ -2,9 +2,10 @@
 #include <map>
 #include <memory>
 #include "utils.h"
+#include "ecc.h"
 
-// ----------------------------------------------------------------------------
-// net: socket helpers + length prefixed framing
+// ===== net =====
+// socket helpers + length prefixed framing
 //
 // TCP is a byte stream, so we need to know where one message ends.
 // Every frame on the wire is: [4 byte length, big endian][that many bytes]
@@ -21,8 +22,8 @@ Bytes recv_frame(int fd);
 int connect_to(const std::string& host, int port);
 int listen_on(int port);
 
-// ----------------------------------------------------------------------------
-// protocol: banking message format
+// ===== protocol =====
+// banking message format
 //
 // A message is a list of key=value pairs, one per line, e.g.
 //     op=WITHDRAW
@@ -64,23 +65,35 @@ std::string format_cents(int64_t cents);
 // strict parse of a non-negative integer, used on the server side
 bool parse_int(const std::string& s, int64_t& out);
 
-// ----------------------------------------------------------------------------
-// handshake: negotiates the shared master secret for a session
+// ===== handshake =====
+// SSH style key exchange, gives both sides the same 32 byte master secret
 //
-// Both functions return the same 32 byte master secret on each side.
-// the channel code turns that into the actual encryption and MAC keys.
+//   ATM  -> bank:  "CHELLO1" || ATM nonce (32) || ATM temp public key (65)
+//   bank -> ATM:   "SHELLO1" || bank nonce (32) || bank temp public key (65)
+//                  || ECDSA signature (64) over the exchange hash
+//   ATM  -> bank:  client Finished (32)
+//   bank -> ATM:   server Finished (32)
 //
-// TODO(team): the handshake in ssh.cpp is a STUB. It sends random nonces in the clear
-// and hashes them, so anyone watching the wire can compute the secret.
-// Replace the insides with the real ECC key exchange (ECDH) + signature check on the
-// server's public key. As long as both sides end up with the same 32 bytes,
-// the banking code doesn't need to change.
+// exchange hash H = SHA256(bank public key || ATM hello || bank hello), like SSH's H.
+// Finished = HMAC over H with a key made from the new master secret, like TLS. It
+// proves both sides ended up with the same keys and saw the same handshake.
+//
+// The ATM already has the bank's public key (like a real ATM would), and checks the
+// signature with it. That stops a fake bank sitting in the middle.
+// Then both sides do ECDH with the temp keys:
+//     master = SHA256( x coord of shared point || H )
+// The temp keys are thrown away after the session, so even if the bank's long term
+// key leaks later, old sessions can't be decrypted (forward secrecy).
 
-Bytes client_handshake(int fd);
-Bytes server_handshake(int fd);
+struct HandshakeError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
-// ----------------------------------------------------------------------------
-// channel: secure channel used for all banking messages after the handshake
+Bytes client_handshake(int fd, const Point& bank_public_key);
+Bytes server_handshake(int fd, const EccKeyPair& bank_key);
+
+// ===== channel =====
+// secure channel used for all banking messages after the handshake
 //
 // What one record looks like on the wire:
 //     frame = ciphertext || HMAC-SHA256(mac_key, seq || ciphertext)

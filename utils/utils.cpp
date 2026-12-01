@@ -3,9 +3,10 @@
 #include <mutex>
 #include <unistd.h>
 #include "utils.h"
+#include "aes.h"
 
-// ----------------------------------------------------------------------------
-// sha256: SHA-256 written from the FIPS 180-4 spec
+// ===== sha256 =====
+// SHA-256 written from the FIPS 180-4 spec
 
 namespace {
 
@@ -71,8 +72,8 @@ Bytes sha256(const Bytes& data) {
     return out;
 }
 
-// ----------------------------------------------------------------------------
-// hmac: HMAC(K, m) = H((K' ^ opad) || H((K' ^ ipad) || m))
+// ===== hmac =====
+// HMAC(K, m) = H((K' ^ opad) || H((K' ^ ipad) || m))
 
 static const size_t BLOCK_SIZE = 64;  // SHA-256 block size in bytes
 
@@ -97,8 +98,8 @@ bool constant_time_equal(const Bytes& a, const Bytes& b) {
     return diff == 0;
 }
 
-// ----------------------------------------------------------------------------
-// rng: hash based DRBG built on our SHA-256.
+// ===== rng =====
+// hash based DRBG built on our SHA-256.
 //
 // state is a 32 byte secret. To make output we hash (state || counter) over and over.
 // After every request we replace the state with H(state || "next") so if someone
@@ -106,7 +107,6 @@ bool constant_time_equal(const Bytes& a, const Bytes& b) {
 //
 // Seed comes from /dev/urandom + the time + pid. The seed is just entropy input,
 // the generator itself is ours.
-// TODO(team): if whoever is doing the RNG part has a different generator, swap it in here.
 
 namespace {
 
@@ -144,25 +144,11 @@ Bytes random_bytes(size_t n) {
     return out;
 }
 
-// ----------------------------------------------------------------------------
-// cipher
-
-namespace {
-
-// PLACEHOLDER - NOT ENCRYPTION. Only here so we can test the banking messages.
-class PlaceholderCipher : public Cipher {
-public:
-    explicit PlaceholderCipher(const Bytes& key) : key_(key) {}
-    Bytes encrypt(const Bytes& plaintext) override { return plaintext; }
-    Bytes decrypt(const Bytes& ciphertext) override { return ciphertext; }
-
-private:
-    Bytes key_;
-};
-
-}  // namespace
+// ===== cipher =====
+// the symmetric cipher the secure channel uses
 
 std::unique_ptr<Cipher> make_cipher(const Bytes& key) {
-    // TODO(team): return std::make_unique<DESCipher>(key);
-    return std::make_unique<PlaceholderCipher>(key);
+    // AES-256 in CBC mode with a random IV per message (see aes.cpp).
+    // key is the 32 byte key from the handshake's key derivation
+    return std::make_unique<AES>(key);
 }

@@ -7,7 +7,7 @@
 #define AES_256_BLOCK_SIZE 16 // 128 bit
 #define AES_256_ROUNDS 14
 
-#include "../utils.h"
+#include "utils.h"
 #include <cstdint>
 #include <string>
 

@@ -2,4 +2,8 @@
 bank_server
 client
 tests
+aes_test
 accounts.txt*
+# keys are made by the server on first run, never commit the private key
+bank_private.key
+bank_public.key

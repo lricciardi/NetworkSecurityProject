@@ -100,12 +100,140 @@ static void test_bank_logic(Bank& bank) {
     CHECK(reloaded.balance("1001", bal) && bal == 42500, "balance saved to file");
 }
 
-// starts the real server session on one end of a socketpair, returns the client end
-static int start_session(Bank& bank, std::thread& t) {
+// the bank's long term key for the tests (made in main)
+static EccKeyPair bank_key;
+
+// starts the real server session on one end of a socketpair, returns the client end.
+// key = the key the server signs with (normally the real bank key)
+static int start_session(Bank& bank, std::thread& t, const EccKeyPair& key = bank_key) {
     int sv[2];
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    t = std::thread(handle_client, sv[1], std::ref(bank));
+    t = std::thread(handle_client, sv[1], std::ref(bank), std::cref(key));
     return sv[0];
+}
+
+static void test_ecc() {
+    std::cout << "ECC (P-256) / ECDSA:\n";
+    const Point& G = curve_G();
+    CHECK(on_curve(G), "G is on the curve");
+    CHECK(scalar_mult(curve_n(), G).infinity, "n * G = point at infinity");
+
+    // known value of 2G for P-256
+    Point G2 = scalar_mult(2, G);
+    CHECK(to_hex(int_to_bytes(G2.x, 32)) ==
+              "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978", "2G matches known value");
+    CHECK(on_curve(G2) && to_hex(encode_point(point_add(G, G))) == to_hex(encode_point(G2)),
+          "G + G == 2G");
+
+    // ECDH: Alice and Bob end up with the same point
+    EccKeyPair a = ecc_generate_keypair(), b = ecc_generate_keypair();
+    Point s1 = scalar_mult(a.priv, b.pub), s2 = scalar_mult(b.priv, a.pub);
+    CHECK(s1.x == s2.x && s1.y == s2.y, "ECDH shared secret matches on both sides");
+
+    // ECDSA
+    Bytes msg = to_bytes("withdraw 20 dollars");
+    Bytes sig = ecdsa_sign(a.priv, msg);
+    CHECK(ecdsa_verify(a.pub, msg, sig), "valid signature verifies");
+    Bytes sig2 = ecdsa_sign(a.priv, msg);
+    CHECK(sig2 != sig && ecdsa_verify(a.pub, msg, sig2), "new nonce every signature (r differs)");
+    CHECK(!ecdsa_verify(a.pub, to_bytes("withdraw 90 dollars"), sig), "changed message fails");
+    Bytes bad = sig; bad[10] ^= 1;
+    CHECK(!ecdsa_verify(a.pub, msg, bad), "changed signature fails");
+    CHECK(!ecdsa_verify(b.pub, msg, sig), "wrong public key fails");
+
+    // invalid curve attack protection: a point that isn't on the curve gets rejected
+    Bytes enc = encode_point(a.pub);
+    enc[64] ^= 1;
+    bool threw = false;
+    try { decode_point(enc); } catch (EccError&) { threw = true; }
+    CHECK(threw, "point not on the curve is rejected");
+
+    // key files round trip
+    save_private_key("test_priv.key", a);
+    save_public_key("test_pub.key", a.pub);
+    EccKeyPair loaded = load_private_key("test_priv.key");
+    Point loaded_pub = load_public_key("test_pub.key");
+    CHECK(loaded.priv == a.priv && loaded.pub.x == a.pub.x && loaded_pub.y == a.pub.y, "key files save/load");
+    std::remove("test_priv.key");
+    std::remove("test_pub.key");
+}
+
+static void test_handshake(Bank& bank) {
+    std::cout << "Handshake:\n";
+
+    // fake bank: server signs with a different key than the one the ATM trusts
+    {
+        EccKeyPair fake = ecc_generate_keypair();
+        std::thread t;
+        int fd = start_session(bank, t, fake);
+        bool rejected = false;
+        try { client_handshake(fd, bank_key.pub); } catch (HandshakeError&) { rejected = true; }
+        close(fd);
+        t.join();
+        CHECK(rejected, "ATM refuses a fake bank (bad signature)");
+    }
+
+    // client sends a public key that isn't on the curve, server should hang up
+    {
+        std::thread t;
+        int fd = start_session(bank, t);
+        Bytes hello = concat(concat(to_bytes("CHELLO1"), random_bytes(32)), encode_point(curve_G()));
+        hello.back() ^= 1;
+        send_frame(fd, hello);
+        bool closed = false;
+        try { recv_frame(fd); } catch (NetError&) { closed = true; }
+        close(fd);
+        t.join();
+        CHECK(closed, "bank rejects an invalid client key");
+    }
+
+    // man in the middle relays the handshake but changes one bit of the ATM's Finished,
+    // the bank should notice and hang up
+    {
+        int a[2], b[2];
+        socketpair(AF_UNIX, SOCK_STREAM, 0, a);  // ATM <-> MITM
+        socketpair(AF_UNIX, SOCK_STREAM, 0, b);  // MITM <-> bank
+        bool bank_rejected = false;
+        std::thread bank_side([&] {
+            try { server_handshake(b[1], bank_key); } catch (HandshakeError&) { bank_rejected = true; }
+            close(b[1]);
+        });
+        std::thread mitm([&] {
+            try {
+                send_frame(b[0], recv_frame(a[1]));  // ATM hello -> bank
+                send_frame(a[1], recv_frame(b[0]));  // bank hello -> ATM
+                Bytes fin = recv_frame(a[1]);        // ATM Finished
+                fin[0] ^= 1;
+                send_frame(b[0], fin);
+                recv_frame(b[0]);
+            } catch (...) {}
+            close(a[1]);
+            close(b[0]);
+        });
+        bool atm_failed = false;
+        try { client_handshake(a[0], bank_key.pub); } catch (std::exception&) { atm_failed = true; }
+        close(a[0]);
+        mitm.join();
+        bank_side.join();
+        CHECK(bank_rejected && atm_failed, "tampered Finished is caught, handshake fails");
+    }
+
+    // two sessions should never get the same master secret (fresh temp keys each time)
+    {
+        Bytes masters[2];
+        for (int i = 0; i < 2; i++) {
+            int sv[2];
+            socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+            Bytes server_master;
+            std::thread t([&] { server_master = server_handshake(sv[1], bank_key); });
+            masters[i] = client_handshake(sv[0], bank_key.pub);
+            t.join();
+            CHECK(masters[i] == server_master, "ATM and bank get the same master secret");
+            close(sv[0]);
+            close(sv[1]);
+        }
+        CHECK(masters[0] != masters[1], "each session gets a different master secret");
+    }
 }
 
 static void test_over_channel(Bank& bank) {
@@ -115,7 +243,7 @@ static void test_over_channel(Bank& bank) {
     {
         std::thread t;
         int fd = start_session(bank, t);
-        SecureChannel ch(fd, client_handshake(fd), true);
+        SecureChannel ch(fd, client_handshake(fd, bank_key.pub), true);
         Message req;
         req.set("op", Op::LOGIN); req.set("account", "1001"); req.set("pin", "1234");
         ch.send(req);
@@ -130,11 +258,29 @@ static void test_over_channel(Bank& bank) {
         close(fd);
     }
 
+    // what actually goes over the wire should be encrypted (AES), not readable text
+    {
+        int sv[2];
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+        Bytes master = random_bytes(32);
+        SecureChannel atm(sv[0], master, true), bank_end(sv[1], master, false);
+        Message req;
+        req.set("op", Op::LOGIN); req.set("account", "1001"); req.set("pin", "1234");
+        Bytes frame = atm.seal(req);
+        std::string wire = to_string(frame);
+        CHECK(wire.find("pin=1234") == std::string::npos && wire.find("LOGIN") == std::string::npos,
+              "PIN and op are not readable on the wire");
+        Bytes frame2 = atm.seal(req);
+        CHECK(frame != frame2, "same message encrypts differently each time (random IV)");
+        close(sv[0]);
+        close(sv[1]);
+    }
+
     // tampered record: flip one bit, server should hang up
     {
         std::thread t;
         int fd = start_session(bank, t);
-        SecureChannel ch(fd, client_handshake(fd), true);
+        SecureChannel ch(fd, client_handshake(fd, bank_key.pub), true);
         Message req;
         req.set("op", Op::LOGIN); req.set("account", "1001"); req.set("pin", "1234");
         Bytes frame = ch.seal(req);
@@ -151,7 +297,7 @@ static void test_over_channel(Bank& bank) {
     {
         std::thread t;
         int fd = start_session(bank, t);
-        SecureChannel ch(fd, client_handshake(fd), true);
+        SecureChannel ch(fd, client_handshake(fd, bank_key.pub), true);
         Message req;
         req.set("op", Op::LOGIN); req.set("account", "1001"); req.set("pin", "1234");
         ch.send(req); ch.recv();
@@ -178,10 +324,13 @@ int main() {
     Bank bank("test_accounts.txt");
     bank.create_account("1001", "1234", 50000);
     bank.create_account("1002", "4321", 5000);
+    bank_key = ecc_generate_keypair();
 
     test_sha_hmac();
     test_protocol();
     test_bank_logic(bank);
+    test_ecc();
+    test_handshake(bank);
     test_over_channel(bank);
 
     std::remove("test_accounts.txt");

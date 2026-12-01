@@ -7,8 +7,8 @@
 #include <cctype>
 #include "ssh.h"
 
-// ----------------------------------------------------------------------------
-// net: plain POSIX sockets (works on Linux and macOS)
+// ===== net =====
+// plain POSIX sockets (works on Linux and macOS)
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0  // macOS doesn't have it, we ignore SIGPIPE in main() instead
@@ -85,8 +85,7 @@ int listen_on(int port) {
     return fd;
 }
 
-// ----------------------------------------------------------------------------
-// protocol
+// ===== protocol =====
 
 Bytes Message::encode() const {
     std::string out;
@@ -151,33 +150,100 @@ std::string format_cents(int64_t cents) {
     return sign + "$" + std::to_string(cents / 100) + "." + c;
 }
 
-// ----------------------------------------------------------------------------
-// handshake: STUB handshake, see ssh.h
+// ===== handshake =====
+// see ssh.h for the message layout
 
-static const std::string HELLO = "HELLO1";
+static const std::string CLIENT_HELLO = "CHELLO1";
+static const std::string SERVER_HELLO = "SHELLO1";
+static const size_t NONCE_LEN = 32, POINT_LEN = 65, SIG_LEN = 64;
 
-static Bytes check_hello(const Bytes& msg) {
-    if (msg.size() != HELLO.size() + 32 || to_string(Bytes(msg.begin(), msg.begin() + HELLO.size())) != HELLO)
-        throw NetError("bad handshake message");
-    return Bytes(msg.begin() + HELLO.size(), msg.end());
+static Bytes slice(const Bytes& b, size_t start, size_t len) {
+    return Bytes(b.begin() + start, b.begin() + start + len);
 }
 
-Bytes client_handshake(int fd) {
-    Bytes client_nonce = random_bytes(32);
-    send_frame(fd, concat(to_bytes(HELLO), client_nonce));
-    Bytes server_nonce = check_hello(recv_frame(fd));
-    return sha256(concat(client_nonce, server_nonce));
+// a bad point from the other side is a handshake failure
+static Point read_point(const Bytes& b) {
+    try {
+        return decode_point(b);
+    } catch (EccError& e) {
+        throw HandshakeError(e.what());
+    }
 }
 
-Bytes server_handshake(int fd) {
-    Bytes client_nonce = check_hello(recv_frame(fd));
-    Bytes server_nonce = random_bytes(32);
-    send_frame(fd, concat(to_bytes(HELLO), server_nonce));
-    return sha256(concat(client_nonce, server_nonce));
+static bool starts_with(const Bytes& b, const std::string& tag) {
+    return b.size() >= tag.size() && to_string(slice(b, 0, tag.size())) == tag;
 }
 
-// ----------------------------------------------------------------------------
-// channel
+// ECDH: my temp private key * their temp public key = same point on both sides
+static Bytes derive_master(const mpz_class& my_priv, const Point& their_pub, const Bytes& exchange_hash) {
+    Point shared = scalar_mult(my_priv, their_pub);
+    if (shared.infinity) throw HandshakeError("bad shared secret");
+    return sha256(concat(int_to_bytes(shared.x, 32), exchange_hash));
+}
+
+// "Finished" check value, like TLS: proves both sides got the same master secret and
+// saw the exact same handshake messages. keyed with a key made from the new master
+// secret (TLS 1.3 does the same thing with its finished_key)
+static Bytes finished_value(const Bytes& master, const std::string& who, const Bytes& exchange_hash) {
+    Bytes finished_key = sha256(concat(master, to_bytes("finished")));
+    return hmac_sha256(finished_key, concat(to_bytes(who + " finished"), exchange_hash));
+}
+
+static void check_finished(const Bytes& got, const Bytes& expected) {
+    if (!constant_time_equal(got, expected))
+        throw HandshakeError("Finished check failed (handshake was tampered with)");
+}
+
+Bytes client_handshake(int fd, const Point& bank_public_key) {
+    EccKeyPair temp = ecc_generate_keypair();
+    Bytes hello = concat(concat(to_bytes(CLIENT_HELLO), random_bytes(NONCE_LEN)), encode_point(temp.pub));
+    send_frame(fd, hello);
+
+    Bytes reply = recv_frame(fd);
+    size_t body_len = SERVER_HELLO.size() + NONCE_LEN + POINT_LEN;
+    if (reply.size() != body_len + SIG_LEN || !starts_with(reply, SERVER_HELLO))
+        throw HandshakeError("bad server hello");
+
+    Bytes server_part = slice(reply, 0, body_len);
+    Bytes signature = slice(reply, body_len, SIG_LEN);
+
+    // exchange hash, like SSH's H: bank's public key + both hello messages
+    Bytes exchange_hash = sha256(concat(concat(encode_point(bank_public_key), hello), server_part));
+
+    // the signature covers OUR hello too, so an attacker can't swap our temp key
+    // or replay an old server reply
+    if (!ecdsa_verify(bank_public_key, exchange_hash, signature))
+        throw HandshakeError("bank signature check failed (not the real bank?)");
+
+    Point server_temp = read_point(slice(reply, SERVER_HELLO.size() + NONCE_LEN, POINT_LEN));
+    Bytes master = derive_master(temp.priv, server_temp, exchange_hash);
+
+    // Finished: we go first, then check the bank's
+    send_frame(fd, finished_value(master, "client", exchange_hash));
+    check_finished(recv_frame(fd), finished_value(master, "server", exchange_hash));
+    return master;
+}
+
+Bytes server_handshake(int fd, const EccKeyPair& bank_key) {
+    Bytes hello = recv_frame(fd);
+    if (hello.size() != CLIENT_HELLO.size() + NONCE_LEN + POINT_LEN || !starts_with(hello, CLIENT_HELLO))
+        throw HandshakeError("bad client hello");
+    Point client_temp = read_point(slice(hello, CLIENT_HELLO.size() + NONCE_LEN, POINT_LEN));
+
+    EccKeyPair temp = ecc_generate_keypair();
+    Bytes server_part = concat(concat(to_bytes(SERVER_HELLO), random_bytes(NONCE_LEN)), encode_point(temp.pub));
+    Bytes exchange_hash = sha256(concat(concat(encode_point(bank_key.pub), hello), server_part));
+    send_frame(fd, concat(server_part, ecdsa_sign(bank_key.priv, exchange_hash)));
+
+    Bytes master = derive_master(temp.priv, client_temp, exchange_hash);
+
+    // Finished: check the ATM's, then send ours
+    check_finished(recv_frame(fd), finished_value(master, "client", exchange_hash));
+    send_frame(fd, finished_value(master, "server", exchange_hash));
+    return master;
+}
+
+// ===== channel =====
 
 static const size_t TAG_LEN = 32;
 

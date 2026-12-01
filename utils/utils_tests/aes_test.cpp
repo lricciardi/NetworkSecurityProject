@@ -1,6 +1,6 @@
 // Test AES class on both single-block encryption/decryption and CBC
 #include "../aes.h"
-#include "../../utils.h" // TODO: move utils.cpp and utils.h into utils folder
+#include "../utils.h"
 #include <cassert>
 #include <iostream>
 #include <string>
