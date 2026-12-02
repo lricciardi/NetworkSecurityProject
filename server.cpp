@@ -2,9 +2,9 @@
 //
 // usage: ./bank_server [port] [accounts file]
 //
-// The first time it runs it makes the bank's ECC key pair:
-//   bank_private.key  - stays on the server, never share it
-//   bank_public.key   - copy this to every ATM
+// The first time it runs it makes the bank's key pairs (ECDSA + Cramer-Shoup):
+//   bank_private.key, bank_cs_private.key  - stay on the server, never share them
+//   bank_public.key, bank_cs_public.key    - copy these to every ATM
 #include "utils.h"
 #include "ssh.h"
 #include "bank.h"
@@ -28,17 +28,21 @@ int main(int argc, char** argv) {
         bank.create_account("1002", "4321", 5000);
     }
 
-    // load the bank's long term signing key, or make one if this is the first run
-    EccKeyPair bank_key;
-    if (std::ifstream("bank_private.key")) {
-        bank_key = load_private_key("bank_private.key");
+    // load the bank's long term keys (ECDSA + Cramer-Shoup), or make them on the first run
+    BankKeys bank_keys;
+    if (std::ifstream("bank_private.key") && std::ifstream("bank_cs_private.key")) {
+        bank_keys.sign = load_private_key("bank_private.key");
+        bank_keys.cs = load_cs_private_key("bank_cs_private.key");
     } else {
-        std::cout << "No bank key found, generating a new ECC key pair:\n"
-                  << "  bank_private.key (keep this secret)\n"
-                  << "  bank_public.key  (give this to the ATMs)\n";
-        bank_key = ecc_generate_keypair();
-        save_private_key("bank_private.key", bank_key);
-        save_public_key("bank_public.key", bank_key.pub);
+        std::cout << "No bank keys found, generating new ones:\n"
+                  << "  bank_private.key, bank_cs_private.key  (keep these secret)\n"
+                  << "  bank_public.key, bank_cs_public.key    (give these to the ATMs)\n";
+        bank_keys.sign = ecc_generate_keypair();
+        bank_keys.cs = generate_keypair();
+        save_private_key("bank_private.key", bank_keys.sign);
+        save_public_key("bank_public.key", bank_keys.sign.pub);
+        save_cs_private_key("bank_cs_private.key", bank_keys.cs);
+        save_cs_public_key("bank_cs_public.key", bank_keys.cs.publicKey);
     }
 
     int lfd = listen_on(port);
@@ -48,6 +52,6 @@ int main(int argc, char** argv) {
         int cfd = accept(lfd, nullptr, nullptr);
         if (cfd < 0) continue;
         // one thread per ATM. Bank has its own lock so this is safe.
-        std::thread(handle_client, cfd, std::ref(bank), std::cref(bank_key)).detach();
+        std::thread(handle_client, cfd, std::ref(bank), std::cref(bank_keys)).detach();
     }
 }

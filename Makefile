@@ -38,6 +38,6 @@ test: tests aes_test paillier_test pkc_test
 	./tests
 
 clean:
-	rm -f *.o utils/*.o utils/utils_tests/*.o bank_server client tests aes_test pkc_test
+	rm -f *.o utils/*.o utils/utils_tests/*.o bank_server client tests aes_test paillier_test pkc_test
 
 .PHONY: all test clean

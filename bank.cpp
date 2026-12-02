@@ -210,9 +210,9 @@ Message process_request(const Message& req, Bank& bank, std::string& acct) {
     return error_msg("unknown operation");
 }
 
-void handle_client(int fd, Bank& bank, const EccKeyPair& bank_key) {
+void handle_client(int fd, Bank& bank, const BankKeys& bank_keys) {
     try {
-        Bytes master = server_handshake(fd, bank_key);
+        Bytes master = server_handshake(fd, bank_keys);
         SecureChannel ch(fd, master, /*is_client=*/false);
         std::string acct;
         while (true) {

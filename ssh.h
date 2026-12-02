@@ -3,6 +3,7 @@
 #include <memory>
 #include "utils.h"
 #include "ecc.h"
+#include "pkc.h"
 
 // ===== net =====
 // socket helpers + length prefixed framing
@@ -66,31 +67,53 @@ std::string format_cents(int64_t cents);
 bool parse_int(const std::string& s, int64_t& out);
 
 // ===== handshake =====
-// SSH style key exchange, gives both sides the same 32 byte master secret
+// SSH style key exchange, gives both sides the same 32 byte master secret.
+// It combines two public key systems:
+//   - ECDH with temp keys (forward secrecy)
+//   - Cramer-Shoup (pkc.h), which is IND-CCA secure, to send the bank a random secret
 //
-//   ATM  -> bank:  "CHELLO1" || ATM nonce (32) || ATM temp public key (65)
-//   bank -> ATM:   "SHELLO1" || bank nonce (32) || bank temp public key (65)
+//   ATM  -> bank:  "CHELLO2" || ATM nonce (32) || ATM temp ECDH key (65)
+//                  || Cramer-Shoup encryption of a random point M (under the bank's CS key)
+//   bank -> ATM:   "SHELLO2" || bank nonce (32) || bank temp ECDH key (65)
 //                  || ECDSA signature (64) over the exchange hash
 //   ATM  -> bank:  client Finished (32)
 //   bank -> ATM:   server Finished (32)
 //
-// exchange hash H = SHA256(bank public key || ATM hello || bank hello), like SSH's H.
-// Finished = HMAC over H with a key made from the new master secret, like TLS. It
-// proves both sides ended up with the same keys and saw the same handshake.
+// exchange hash H = SHA256(bank ECDSA key || bank CS key || ATM hello || bank hello),
+// like SSH's H. The ATM hello is inside H, so the signature covers the CS ciphertext too.
 //
-// The ATM already has the bank's public key (like a real ATM would), and checks the
-// signature with it. That stops a fake bank sitting in the middle.
-// Then both sides do ECDH with the temp keys:
-//     master = SHA256( x coord of shared point || H )
-// The temp keys are thrown away after the session, so even if the bank's long term
-// key leaks later, old sessions can't be decrypted (forward secrecy).
+//     master = SHA256( x of ECDH shared point || x of M || H )
+//
+// So an attacker would have to break BOTH ECDH and Cramer-Shoup to get the key.
+// Only the real bank can decrypt M, so getting the Finished check right also proves
+// it's the bank. The ECDSA signature checks that on top of that.
+// Finished = HMAC over H with a key made from the master secret, like TLS.
+// The temp ECDH keys are thrown away after the session (forward secrecy).
 
 struct HandshakeError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-Bytes client_handshake(int fd, const Point& bank_public_key);
-Bytes server_handshake(int fd, const EccKeyPair& bank_key);
+// everything the bank keeps secret
+struct BankKeys {
+    EccKeyPair sign;  // ECDSA, proves it's the bank
+    KeyPair cs;       // Cramer-Shoup, the ATM encrypts its secret to this
+};
+
+// what every ATM has a copy of
+struct BankPublicKeys {
+    Point sign;
+    PublicKey cs;
+};
+
+Bytes client_handshake(int fd, const BankPublicKeys& bank);
+Bytes server_handshake(int fd, const BankKeys& bank);
+
+// Cramer-Shoup key files (hex, one value per line)
+void save_cs_private_key(const std::string& path, const KeyPair& kp);
+KeyPair load_cs_private_key(const std::string& path);
+void save_cs_public_key(const std::string& path, const PublicKey& pub);
+PublicKey load_cs_public_key(const std::string& path);
 
 // ===== channel =====
 // secure channel used for all banking messages after the handshake

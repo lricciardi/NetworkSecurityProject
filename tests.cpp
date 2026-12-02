@@ -101,11 +101,12 @@ static void test_bank_logic(Bank& bank) {
 }
 
 // the bank's long term key for the tests (made in main)
-static EccKeyPair bank_key;
+static BankKeys bank_keys;      // what the bank has
+static BankPublicKeys bank_pub;  // what the ATM has
 
 // starts the real server session on one end of a socketpair, returns the client end.
 // key = the key the server signs with (normally the real bank key)
-static int start_session(Bank& bank, std::thread& t, const EccKeyPair& key = bank_key) {
+static int start_session(Bank& bank, std::thread& t, const BankKeys& key = bank_keys) {
     int sv[2];
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
     t = std::thread(handle_client, sv[1], std::ref(bank), std::cref(key));
@@ -163,11 +164,12 @@ static void test_handshake(Bank& bank) {
 
     // fake bank: server signs with a different key than the one the ATM trusts
     {
-        EccKeyPair fake = ecc_generate_keypair();
+        BankKeys fake = bank_keys;
+        fake.sign = ecc_generate_keypair();
         std::thread t;
         int fd = start_session(bank, t, fake);
         bool rejected = false;
-        try { client_handshake(fd, bank_key.pub); } catch (HandshakeError&) { rejected = true; }
+        try { client_handshake(fd, bank_pub); } catch (HandshakeError&) { rejected = true; }
         close(fd);
         t.join();
         CHECK(rejected, "ATM refuses a fake bank (bad signature)");
@@ -177,8 +179,10 @@ static void test_handshake(Bank& bank) {
     {
         std::thread t;
         int fd = start_session(bank, t);
-        Bytes hello = concat(concat(to_bytes("CHELLO1"), random_bytes(32)), encode_point(curve_G()));
-        hello.back() ^= 1;
+        Bytes bad_point = encode_point(curve_G());
+        bad_point.back() ^= 1;
+        Bytes cs = serialize(pkc_encrypt(curve_G(), bank_pub.cs));
+        Bytes hello = concat(concat(concat(to_bytes("CHELLO2"), random_bytes(32)), bad_point), cs);
         send_frame(fd, hello);
         bool closed = false;
         try { recv_frame(fd); } catch (NetError&) { closed = true; }
@@ -195,7 +199,7 @@ static void test_handshake(Bank& bank) {
         socketpair(AF_UNIX, SOCK_STREAM, 0, b);  // MITM <-> bank
         bool bank_rejected = false;
         std::thread bank_side([&] {
-            try { server_handshake(b[1], bank_key); } catch (HandshakeError&) { bank_rejected = true; }
+            try { server_handshake(b[1], bank_keys); } catch (HandshakeError&) { bank_rejected = true; }
             close(b[1]);
         });
         std::thread mitm([&] {
@@ -211,11 +215,70 @@ static void test_handshake(Bank& bank) {
             close(b[0]);
         });
         bool atm_failed = false;
-        try { client_handshake(a[0], bank_key.pub); } catch (std::exception&) { atm_failed = true; }
+        try { client_handshake(a[0], bank_pub); } catch (std::exception&) { atm_failed = true; }
         close(a[0]);
         mitm.join();
         bank_side.join();
         CHECK(bank_rejected && atm_failed, "tampered Finished is caught, handshake fails");
+    }
+
+    // Cramer-Shoup part of the handshake
+
+    // ATM has the wrong CS public key -> bank can't decrypt the secret, handshake fails
+    {
+        BankPublicKeys wrong = bank_pub;
+        wrong.cs = generate_keypair().publicKey;
+        std::thread t;
+        int fd = start_session(bank, t);
+        bool hs_failed = false;
+        try { client_handshake(fd, wrong); } catch (std::exception&) { hs_failed = true; }
+        close(fd);
+        t.join();
+        CHECK(hs_failed, "wrong Cramer-Shoup key, handshake fails");
+    }
+
+    // man in the middle changes one byte of the CS ciphertext in the ATM hello.
+    // Cramer-Shoup's v check should reject it (IND-CCA), so the bank hangs up
+    {
+        int a[2], b[2];
+        socketpair(AF_UNIX, SOCK_STREAM, 0, a);
+        socketpair(AF_UNIX, SOCK_STREAM, 0, b);
+        std::string bank_error;
+        std::thread bank_side([&] {
+            try { server_handshake(b[1], bank_keys); } catch (HandshakeError& e) { bank_error = e.what(); }
+            close(b[1]);
+        });
+        std::thread mitm([&] {
+            try {
+                Bytes hello = recv_frame(a[1]);
+                hello[hello.size() - 40] ^= 1;  // inside the last point (v) of the CS ciphertext
+                send_frame(b[0], hello);
+                send_frame(a[1], recv_frame(b[0]));
+            } catch (...) {}
+            close(a[1]);
+            close(b[0]);
+        });
+        bool atm_failed = false;
+        try { client_handshake(a[0], bank_pub); } catch (std::exception&) { atm_failed = true; }
+        close(a[0]);
+        mitm.join();
+        bank_side.join();
+        CHECK(atm_failed && !bank_error.empty(), "tampered Cramer-Shoup ciphertext is rejected");
+    }
+
+    // CS key files round trip
+    {
+        save_cs_private_key("test_cs_priv.key", bank_keys.cs);
+        save_cs_public_key("test_cs_pub.key", bank_keys.cs.publicKey);
+        KeyPair loaded = load_cs_private_key("test_cs_priv.key");
+        PublicKey loaded_pub = load_cs_public_key("test_cs_pub.key");
+        Point m = scalar_mult(777, curve_G());
+        Point back = pkc_decrypt(pkc_encrypt(m, loaded_pub), loaded.privateKey);
+        CHECK(encode_point(back) == encode_point(m) &&
+              encode_point(loaded.publicKey.H) == encode_point(bank_keys.cs.publicKey.H),
+              "Cramer-Shoup key files save/load");
+        std::remove("test_cs_priv.key");
+        std::remove("test_cs_pub.key");
     }
 
     // two sessions should never get the same master secret (fresh temp keys each time)
@@ -225,8 +288,8 @@ static void test_handshake(Bank& bank) {
             int sv[2];
             socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
             Bytes server_master;
-            std::thread t([&] { server_master = server_handshake(sv[1], bank_key); });
-            masters[i] = client_handshake(sv[0], bank_key.pub);
+            std::thread t([&] { server_master = server_handshake(sv[1], bank_keys); });
+            masters[i] = client_handshake(sv[0], bank_pub);
             t.join();
             CHECK(masters[i] == server_master, "ATM and bank get the same master secret");
             close(sv[0]);
@@ -243,7 +306,7 @@ static void test_over_channel(Bank& bank) {
     {
         std::thread t;
         int fd = start_session(bank, t);
-        SecureChannel ch(fd, client_handshake(fd, bank_key.pub), true);
+        SecureChannel ch(fd, client_handshake(fd, bank_pub), true);
         Message req;
         req.set("op", Op::LOGIN); req.set("account", "1001"); req.set("pin", "1234");
         ch.send(req);
@@ -280,7 +343,7 @@ static void test_over_channel(Bank& bank) {
     {
         std::thread t;
         int fd = start_session(bank, t);
-        SecureChannel ch(fd, client_handshake(fd, bank_key.pub), true);
+        SecureChannel ch(fd, client_handshake(fd, bank_pub), true);
         Message req;
         req.set("op", Op::LOGIN); req.set("account", "1001"); req.set("pin", "1234");
         Bytes frame = ch.seal(req);
@@ -297,7 +360,7 @@ static void test_over_channel(Bank& bank) {
     {
         std::thread t;
         int fd = start_session(bank, t);
-        SecureChannel ch(fd, client_handshake(fd, bank_key.pub), true);
+        SecureChannel ch(fd, client_handshake(fd, bank_pub), true);
         Message req;
         req.set("op", Op::LOGIN); req.set("account", "1001"); req.set("pin", "1234");
         ch.send(req); ch.recv();
@@ -324,7 +387,10 @@ int main() {
     Bank bank("test_accounts.txt");
     bank.create_account("1001", "1234", 50000);
     bank.create_account("1002", "4321", 5000);
-    bank_key = ecc_generate_keypair();
+    bank_keys.sign = ecc_generate_keypair();
+    bank_keys.cs = generate_keypair();
+    bank_pub.sign = bank_keys.sign.pub;
+    bank_pub.cs = bank_keys.cs.publicKey;
 
     test_sha_hmac();
     test_protocol();

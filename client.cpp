@@ -1,20 +1,45 @@
 // client.cpp - the ATM client
 //
-// usage: ./client [host] [port] [bank public key file]
+// usage: ./client [host] [port]
 //
-// The ATM needs bank_public.key (made by the server the first time it runs)
-// so it can check it's talking to the real bank.
+// The ATM needs bank_public.key and bank_cs_public.key (made by the server the
+// first time it runs) to check it's the real bank and to encrypt its secret to it.
 #include "utils.h"
 #include "ssh.h"
 #include "bank.h"
 #include <csignal>
 #include <iostream>
+#include <termios.h>
 #include <unistd.h>
 
 static std::string prompt(const std::string& text) {
     std::cout << text;
     std::string s;
     if (!std::getline(std::cin, s)) throw std::runtime_error("input closed");
+    return s;
+}
+
+// same as prompt() but doesn't show what you type, like a real ATM.
+// turns off terminal echo while reading, then turns it back on
+static std::string prompt_hidden(const std::string& text) {
+    termios old_settings;
+    bool is_terminal = tcgetattr(STDIN_FILENO, &old_settings) == 0;
+    if (is_terminal) {
+        termios no_echo = old_settings;
+        no_echo.c_lflag &= ~ECHO;
+        tcsetattr(STDIN_FILENO, TCSANOW, &no_echo);
+    }
+    std::string s;
+    try {
+        s = prompt(text);
+    } catch (...) {
+        if (is_terminal) tcsetattr(STDIN_FILENO, TCSANOW, &old_settings);
+        throw;
+    }
+    if (is_terminal) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &old_settings);
+        std::cout << "\n";  // the enter key didn't echo, so add the newline ourselves
+    }
     return s;
 }
 
@@ -39,14 +64,14 @@ int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     std::string host = argc > 1 ? argv[1] : "127.0.0.1";
     int port = argc > 2 ? std::stoi(argv[2]) : 5555;
-    std::string key_file = argc > 3 ? argv[3] : "bank_public.key";
-
-    Point bank_pub;
+    BankPublicKeys bank_pub;
     try {
-        bank_pub = load_public_key(key_file);
+        bank_pub.sign = load_public_key("bank_public.key");
+        bank_pub.cs = load_cs_public_key("bank_cs_public.key");
     } catch (std::exception& e) {
-        std::cerr << "Can't load the bank's public key (" << key_file << "): " << e.what() << "\n"
-                  << "Run the server once to make it, then copy it next to the ATM.\n";
+        std::cerr << "Can't load the bank's public keys: " << e.what() << "\n"
+                  << "Run the server once to make them, then copy bank_public.key and\n"
+                  << "bank_cs_public.key next to the ATM.\n";
         return 1;
     }
 
@@ -69,7 +94,7 @@ int main(int argc, char** argv) {
             Message req;
             req.set("op", Op::LOGIN);
             req.set("account", prompt("Account number: "));
-            req.set("pin", prompt("PIN: "));
+            req.set("pin", prompt_hidden("PIN: "));
             if (do_request(ch, req, resp)) break;
             if (resp.get("msg").find("locked") != std::string::npos) {
                 close(fd);

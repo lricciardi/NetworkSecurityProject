@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cctype>
+#include <fstream>
 #include "ssh.h"
 
 // ===== net =====
@@ -153,8 +154,8 @@ std::string format_cents(int64_t cents) {
 // ===== handshake =====
 // see ssh.h for the message layout
 
-static const std::string CLIENT_HELLO = "CHELLO1";
-static const std::string SERVER_HELLO = "SHELLO1";
+static const std::string CLIENT_HELLO = "CHELLO2";
+static const std::string SERVER_HELLO = "SHELLO2";
 static const size_t NONCE_LEN = 32, POINT_LEN = 65, SIG_LEN = 64;
 
 static Bytes slice(const Bytes& b, size_t start, size_t len) {
@@ -174,11 +175,23 @@ static bool starts_with(const Bytes& b, const std::string& tag) {
     return b.size() >= tag.size() && to_string(slice(b, 0, tag.size())) == tag;
 }
 
-// ECDH: my temp private key * their temp public key = same point on both sides
-static Bytes derive_master(const mpz_class& my_priv, const Point& their_pub, const Bytes& exchange_hash) {
-    Point shared = scalar_mult(my_priv, their_pub);
-    if (shared.infinity) throw HandshakeError("bad shared secret");
-    return sha256(concat(int_to_bytes(shared.x, 32), exchange_hash));
+static Bytes encode_cs_public(const PublicKey& k) {
+    return concat(concat(encode_point(k.C), encode_point(k.D)), encode_point(k.H));
+}
+
+static Bytes make_exchange_hash(const Point& sign_pub, const PublicKey& cs_pub,
+                                const Bytes& client_hello, const Bytes& server_part) {
+    Bytes keys = concat(encode_point(sign_pub), encode_cs_public(cs_pub));
+    return sha256(concat(concat(keys, client_hello), server_part));
+}
+
+// mix both secrets: ECDH shared point and the Cramer-Shoup point M
+static Bytes derive_master(const mpz_class& my_priv, const Point& their_pub,
+                           const Point& M, const Bytes& exchange_hash) {
+    Point shared = scalar_mult(my_priv, their_pub);  // ECDH: same point on both sides
+    if (shared.infinity || M.infinity) throw HandshakeError("bad shared secret");
+    Bytes secrets = concat(int_to_bytes(shared.x, 32), int_to_bytes(M.x, 32));
+    return sha256(concat(secrets, exchange_hash));
 }
 
 // "Finished" check value, like TLS: proves both sides got the same master secret and
@@ -194,9 +207,15 @@ static void check_finished(const Bytes& got, const Bytes& expected) {
         throw HandshakeError("Finished check failed (handshake was tampered with)");
 }
 
-Bytes client_handshake(int fd, const Point& bank_public_key) {
+Bytes client_handshake(int fd, const BankPublicKeys& bank) {
     EccKeyPair temp = ecc_generate_keypair();
+
+    // random secret point M = s*G, encrypted so only the bank can read it
+    Point M = scalar_mult(ecc_generate_keypair().priv, curve_G());
+    Bytes cs_ciphertext = serialize(pkc_encrypt(M, bank.cs));
+
     Bytes hello = concat(concat(to_bytes(CLIENT_HELLO), random_bytes(NONCE_LEN)), encode_point(temp.pub));
+    hello = concat(hello, cs_ciphertext);
     send_frame(fd, hello);
 
     Bytes reply = recv_frame(fd);
@@ -206,17 +225,15 @@ Bytes client_handshake(int fd, const Point& bank_public_key) {
 
     Bytes server_part = slice(reply, 0, body_len);
     Bytes signature = slice(reply, body_len, SIG_LEN);
+    Bytes exchange_hash = make_exchange_hash(bank.sign, bank.cs, hello, server_part);
 
-    // exchange hash, like SSH's H: bank's public key + both hello messages
-    Bytes exchange_hash = sha256(concat(concat(encode_point(bank_public_key), hello), server_part));
-
-    // the signature covers OUR hello too, so an attacker can't swap our temp key
-    // or replay an old server reply
-    if (!ecdsa_verify(bank_public_key, exchange_hash, signature))
+    // the signature covers OUR hello too (temp key + CS ciphertext), so an attacker
+    // can't swap them or replay an old server reply
+    if (!ecdsa_verify(bank.sign, exchange_hash, signature))
         throw HandshakeError("bank signature check failed (not the real bank?)");
 
     Point server_temp = read_point(slice(reply, SERVER_HELLO.size() + NONCE_LEN, POINT_LEN));
-    Bytes master = derive_master(temp.priv, server_temp, exchange_hash);
+    Bytes master = derive_master(temp.priv, server_temp, M, exchange_hash);
 
     // Finished: we go first, then check the bank's
     send_frame(fd, finished_value(master, "client", exchange_hash));
@@ -224,23 +241,82 @@ Bytes client_handshake(int fd, const Point& bank_public_key) {
     return master;
 }
 
-Bytes server_handshake(int fd, const EccKeyPair& bank_key) {
+Bytes server_handshake(int fd, const BankKeys& bank) {
     Bytes hello = recv_frame(fd);
-    if (hello.size() != CLIENT_HELLO.size() + NONCE_LEN + POINT_LEN || !starts_with(hello, CLIENT_HELLO))
+    size_t fixed_len = CLIENT_HELLO.size() + NONCE_LEN + POINT_LEN;
+    if (hello.size() <= fixed_len || !starts_with(hello, CLIENT_HELLO))
         throw HandshakeError("bad client hello");
     Point client_temp = read_point(slice(hello, CLIENT_HELLO.size() + NONCE_LEN, POINT_LEN));
 
+    // decrypt the ATM's secret. Cramer-Shoup checks v first, so a tampered or made up
+    // ciphertext gets rejected here (that's the IND-CCA part)
+    Point M;
+    try {
+        M = pkc_decrypt(deserialize(slice(hello, fixed_len, hello.size() - fixed_len)), bank.cs.privateKey);
+    } catch (std::exception& e) {
+        throw HandshakeError(std::string("bad Cramer-Shoup ciphertext: ") + e.what());
+    }
+
     EccKeyPair temp = ecc_generate_keypair();
     Bytes server_part = concat(concat(to_bytes(SERVER_HELLO), random_bytes(NONCE_LEN)), encode_point(temp.pub));
-    Bytes exchange_hash = sha256(concat(concat(encode_point(bank_key.pub), hello), server_part));
-    send_frame(fd, concat(server_part, ecdsa_sign(bank_key.priv, exchange_hash)));
+    Bytes exchange_hash = make_exchange_hash(bank.sign.pub, bank.cs.publicKey, hello, server_part);
+    send_frame(fd, concat(server_part, ecdsa_sign(bank.sign.priv, exchange_hash)));
 
-    Bytes master = derive_master(temp.priv, client_temp, exchange_hash);
+    Bytes master = derive_master(temp.priv, client_temp, M, exchange_hash);
 
     // Finished: check the ATM's, then send ours
     check_finished(recv_frame(fd), finished_value(master, "client", exchange_hash));
     send_frame(fd, finished_value(master, "server", exchange_hash));
     return master;
+}
+
+// Cramer-Shoup key files
+
+static std::vector<std::string> read_lines(const std::string& path, size_t count) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("could not read " + path);
+    std::vector<std::string> lines;
+    std::string line;
+    while (lines.size() < count && std::getline(f, line)) lines.push_back(line);
+    if (lines.size() != count) throw std::runtime_error("bad key file " + path);
+    return lines;
+}
+
+void save_cs_private_key(const std::string& path, const KeyPair& kp) {
+    std::ofstream f(path);
+    const PrivateKey& k = kp.privateKey;
+    for (const mpz_class* v : {&k.x1, &k.x2, &k.y1, &k.y2, &k.z}) f << to_hex(int_to_bytes(*v, 32)) << "\n";
+}
+
+KeyPair load_cs_private_key(const std::string& path) {
+    std::vector<std::string> lines = read_lines(path, 5);
+    KeyPair kp;
+    PrivateKey& k = kp.privateKey;
+    mpz_class* vals[] = {&k.x1, &k.x2, &k.y1, &k.y2, &k.z};
+    for (int i = 0; i < 5; i++) {
+        *vals[i] = bytes_to_int(from_hex(lines[i]));
+        if (*vals[i] < 1 || *vals[i] >= curve_n()) throw std::runtime_error("bad private key in " + path);
+    }
+    // public key comes straight from the private key (same math as generate_keypair)
+    kp.publicKey.C = point_add(scalar_mult(k.x1, G1()), scalar_mult(k.x2, G2()));
+    kp.publicKey.D = point_add(scalar_mult(k.y1, G1()), scalar_mult(k.y2, G2()));
+    kp.publicKey.H = scalar_mult(k.z, G1());
+    return kp;
+}
+
+void save_cs_public_key(const std::string& path, const PublicKey& pub) {
+    std::ofstream f(path);
+    f << to_hex(encode_point(pub.C)) << "\n" << to_hex(encode_point(pub.D)) << "\n" << to_hex(encode_point(pub.H)) << "\n";
+}
+
+PublicKey load_cs_public_key(const std::string& path) {
+    std::vector<std::string> lines = read_lines(path, 3);
+    PublicKey pub;
+    pub.C = decode_point(from_hex(lines[0]));
+    pub.D = decode_point(from_hex(lines[1]));
+    pub.H = decode_point(from_hex(lines[2]));
+    if (pub.H.infinity) throw std::runtime_error("bad public key in " + path);
+    return pub;
 }
 
 // ===== channel =====
