@@ -88,6 +88,6 @@ int main() {
     std::cout << "\nTest decryption fails with wrong private key\n";
     KeyPair diffKp = generate_keypair();
     test_tamper_reject(encrypted, diffKp.privateKey);
-    std::cout << "decryption fails with wrong private key: PASS\n";
+    std::cout << "PASS\n\n";
 	return 0;
 }
