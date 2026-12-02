@@ -401,6 +401,7 @@ int main() {
 
     std::remove("test_accounts.txt");
     std::remove("test_accounts.txt.log");
+    std::remove("test_accounts.txt.paillier.key");
     std::cout << "\n" << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;
 }

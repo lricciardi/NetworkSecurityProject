@@ -1,6 +1,7 @@
 #pragma once
 #include <map>
 #include <mutex>
+#include "paillier.h"
 #include "utils.h"
 #include "ssh.h"
 
@@ -18,7 +19,7 @@ const int64_t MAX_BALANCE_CENTS = 100000000000LL;
 struct Account {
     Bytes salt;          // random per account
     Bytes pin_hash;      // never store the PIN itself
-    int64_t balance = 0; // cents
+    Paillier::CipherText balance; // encrypted balance in cents
     int failed_attempts = 0;
 };
 
@@ -38,6 +39,9 @@ private:
     void save();  // caller must hold mu_
     void log(const std::string& line);
 
+    void load_or_create_paillier_keys();
+
+    Paillier::KeyPair paillier_keys_;
     std::mutex mu_;  // one lock for everything, so two ATMs can't race on the same account
     std::map<std::string, Account> accounts_;
     std::string path_;

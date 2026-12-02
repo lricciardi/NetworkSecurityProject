@@ -11,3 +11,5 @@ paillier_test
 pkc_test
 bank_cs_private.key
 bank_cs_public.key
+*.paillier.key
+*.paillier.key.tmp
