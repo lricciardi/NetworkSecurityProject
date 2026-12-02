@@ -258,7 +258,7 @@ Bytes AES::encryptWithIV(const Bytes& plaintext, const Bytes& IV) {
 	// CBC encryption
 	Bytes prev = IV;
 	Bytes cipher = IV;
-	for (int i = 0; i < padded.size(); i+=AES_256_BLOCK_SIZE) {
+	for (size_t i = 0; i < padded.size(); i+=AES_256_BLOCK_SIZE) {
 		// Ci = cipher(Pi ^ Pi-1)
 		Bytes block(padded.begin() + i, padded.begin() + i + AES_256_BLOCK_SIZE);
 		Bytes Ci;
@@ -288,7 +288,7 @@ Bytes AES::decrypt(const Bytes& ciphertext) {
 	// decrypt blocks
 	Bytes prev(ciphertext.begin(), ciphertext.begin() + AES_256_BLOCK_SIZE);
 	Bytes plaintext;
-	for (int i = AES_256_BLOCK_SIZE; i < ciphertext.size(); i+=AES_256_BLOCK_SIZE) {
+	for (size_t i = AES_256_BLOCK_SIZE; i < ciphertext.size(); i+=AES_256_BLOCK_SIZE) {
 		// Pi = invcipher(Ci) ^ Ci-1
 		Bytes block(ciphertext.begin() + i, ciphertext.begin() + i + AES_256_BLOCK_SIZE);
 		Bytes Pi;
@@ -305,7 +305,7 @@ Bytes AES::decrypt(const Bytes& ciphertext) {
 	if (padding < 1 || padding > AES_256_BLOCK_SIZE) {
 		throw std::invalid_argument("Invalid padding on ciphertext");
 	}
-	for (int i = plaintext.size() - padding; i < plaintext.size(); i++) {
+	for (size_t i = plaintext.size() - padding; i < plaintext.size(); i++) {
 		if (plaintext[i] != padding) {
 			throw std::invalid_argument("Invalid padding on ciphertext");
 		}

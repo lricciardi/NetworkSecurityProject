@@ -28,6 +28,10 @@ struct EccKeyPair {
 const Point& curve_G();      // the generator point
 const mpz_class& curve_n();  // order of G (how many multiples of G there are)
 
+// Bytes --> point on curve. Useful to get second generator
+// in pkc.h with unknown relation to curve_G
+Point bytes_to_curve(const Bytes& b);
+
 bool on_curve(const Point& P);
 Point point_add(const Point& P, const Point& Q);
 Point scalar_mult(const mpz_class& k, const Point& P);

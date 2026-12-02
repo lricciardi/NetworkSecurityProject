@@ -46,11 +46,68 @@ const Point& curve_G() {
 const mpz_class& curve_n() { return P256_N; }
 
 bool on_curve(const Point& P) {
-    if (P.infinity) return false;
+    if (P.infinity) return true;
     if (P.x < 0 || P.x >= P256_P || P.y < 0 || P.y >= P256_P) return false;
     mpz_class lhs = mod(P.y * P.y, P256_P);
     mpz_class rhs = mod(P.x * P.x * P.x + P256_A * P.x + P256_B, P256_P);
     return lhs == rhs;
+}
+
+// Bytes --> point on curve. Useful to get second generator
+// in pkc.h with unknown relation to curve_G
+Point bytes_to_curve(const Bytes& b) {
+    // Hash the bytes + a counter via sha256, get x coordinate from hash, then
+    // find y such that it is on the curve. Iteratively gets x, y
+    // until it gets valid point on curve and returns it (or gives up
+    // after 1000 tries, though this is unlikely)
+    // 
+    // For finding y:
+    // P-256 has p = 3 (mod 4). Via Fermat's little theorem
+    // (y^2)^(p-1) = 1 (mod p). So the square root y^((p-1)/2) = +-1.
+    // Note (y^2)^((p+1)/4) = y * y^((p-1)/2) = +-y
+    // Above can be used to find y (if square root exists)
+
+    const mpz_class exponent = (P256_P + 1) / 4;
+
+    for (int i = 0; i < 1000; i++) {
+        // we use u64_be to get fixed-length append to b
+        // this ensures different input/i produce different hashes
+        Bytes input = concat(b, u64_be(i));
+        Bytes hash = sha256(input);
+
+        // make sure valid x coordinate (skip if not)
+        // we choose not to do x = x mod p as this introduces
+        // slight bias in x values
+        mpz_class x = bytes_to_int(hash);
+        if (x >= P256_P) {
+            continue;
+        }
+
+        mpz_class y_squared = mod(
+            x * x * x + P256_A * x + P256_B,
+            P256_P
+        );
+
+        // try to find y
+        mpz_class y;
+        mpz_powm(
+            y.get_mpz_t(),
+            y_squared.get_mpz_t(),
+            exponent.get_mpz_t(),
+            P256_P.get_mpz_t()
+        );
+
+        // not every x corresponds to curve point,
+        // verify this y is valid
+        if (mod(y*y, P256_P) != y_squared) {
+            continue;
+        }
+        Point P{x, y, false};
+        if (on_curve(P)) {
+            return P;
+        }
+    }
+    throw EccError("Failed to find point");
 }
 
 // the usual chord-and-tangent rule from class
@@ -113,12 +170,24 @@ Bytes int_to_bytes(const mpz_class& x, size_t len) {
 }
 
 Bytes encode_point(const Point& P) {
+    if (!on_curve(P)) {
+        throw EccError("point not on curve");
+    }
+    if (P.infinity) {
+        // SEC 1 encoding for point at infinity
+        return Bytes{0x00};
+    }
     Bytes out{0x04};
     out = concat(out, int_to_bytes(P.x, 32));
     return concat(out, int_to_bytes(P.y, 32));
 }
 
 Point decode_point(const Bytes& b) {
+    // check for point at infinity
+    if (b.size() == 1 && b[0] == 0x00) {
+        return Point{0, 0, true};
+    }
+    // otherwise must be in uncompressed point format
     if (b.size() != 65 || b[0] != 0x04) throw EccError("bad point encoding");
     Point P;
     P.x = bytes_to_int(Bytes(b.begin() + 1, b.begin() + 33));
@@ -149,7 +218,7 @@ Bytes ecdsa_sign(const mpz_class& priv, const Bytes& msg) {
 }
 
 bool ecdsa_verify(const Point& pub, const Bytes& msg, const Bytes& sig) {
-    if (sig.size() != 64 || !on_curve(pub)) return false;
+    if (sig.size() != 64 || pub.infinity || !on_curve(pub)) return false;
     mpz_class r = bytes_to_int(Bytes(sig.begin(), sig.begin() + 32));
     mpz_class s = bytes_to_int(Bytes(sig.begin() + 32, sig.end()));
     if (r < 1 || r >= P256_N || s < 1 || s >= P256_N) return false;
