@@ -240,7 +240,7 @@ static std::string read_first_line(const std::string& path) {
 }
 
 void save_private_key(const std::string& path, const EccKeyPair& kp) {
-    std::ofstream(path) << to_hex(int_to_bytes(kp.priv, 32)) << "\n";
+    write_private_file(path, to_hex(int_to_bytes(kp.priv, 32)) + "\n");
 }
 
 EccKeyPair load_private_key(const std::string& path) {

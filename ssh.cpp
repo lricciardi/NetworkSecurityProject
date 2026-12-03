@@ -283,9 +283,10 @@ static std::vector<std::string> read_lines(const std::string& path, size_t count
 }
 
 void save_cs_private_key(const std::string& path, const KeyPair& kp) {
-    std::ofstream f(path);
     const PrivateKey& k = kp.privateKey;
-    for (const mpz_class* v : {&k.x1, &k.x2, &k.y1, &k.y2, &k.z}) f << to_hex(int_to_bytes(*v, 32)) << "\n";
+    std::string out;
+    for (const mpz_class* v : {&k.x1, &k.x2, &k.y1, &k.y2, &k.z}) out += to_hex(int_to_bytes(*v, 32)) + "\n";
+    write_private_file(path, out);
 }
 
 KeyPair load_cs_private_key(const std::string& path) {

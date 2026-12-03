@@ -4,9 +4,11 @@
 #include "bank.h"
 #include <csignal>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <sys/socket.h>
 #include <thread>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int passed = 0, failed = 0;
@@ -264,6 +266,34 @@ static void test_handshake(Bank& bank) {
         mitm.join();
         bank_side.join();
         CHECK(atm_failed && !bank_error.empty(), "tampered Cramer-Shoup ciphertext is rejected");
+    }
+
+    // private key files should only be readable by the owner (600).
+    // some drives (like the Windows drive in WSL, /mnt/c) don't store Linux permissions
+    // at all, so first check if this one does. if not, skip instead of failing
+    {
+        std::ofstream("test_perm_probe") << "x\n";
+        chmod("test_perm_probe", 0640);
+        struct stat probe;
+        stat("test_perm_probe", &probe);
+        std::remove("test_perm_probe");
+        if ((probe.st_mode & 0777) != 0640) {
+            std::cout << "  skip  private key file permissions (this drive doesn't store Linux permissions)\n";
+        } else {
+            std::ofstream("test_perm.key") << "old\n";  // pretend an old file with normal 644 permissions is there
+            chmod("test_perm.key", 0644);
+            save_private_key("test_perm.key", bank_keys.sign);
+            save_cs_private_key("test_perm_cs.key", bank_keys.cs);
+            struct stat st1, st2;
+            stat("test_perm.key", &st1);
+            stat("test_perm_cs.key", &st2);
+            bool ok600 = (st1.st_mode & 0777) == 0600 && (st2.st_mode & 0777) == 0600;
+            if (!ok600) std::cout << "        (got " << std::oct << (st1.st_mode & 0777) << " and "
+                                  << (st2.st_mode & 0777) << std::dec << ")\n";
+            CHECK(ok600, "private key files are only readable by the owner (600)");
+            std::remove("test_perm.key");
+            std::remove("test_perm_cs.key");
+        }
     }
 
     // CS key files round trip

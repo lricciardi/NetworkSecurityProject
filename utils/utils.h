@@ -59,6 +59,13 @@ Bytes hmac_sha256(const Bytes& key, const Bytes& msg);
 // compares two tags without stopping early, so timing doesn't leak how many bytes matched
 bool constant_time_equal(const Bytes& a, const Bytes& b);
 
+// ===== private files =====
+// for private keys and other secret stuff. The file gets permissions 600
+// (only the owner can read/write it), so other users on the machine can't read it.
+// A normal ofstream would make it 644, which anyone can read.
+void write_private_file(const std::string& path, const std::string& contents);
+void append_private_file(const std::string& path, const std::string& contents);
+
 // ===== rng =====
 // our own random number generator (hash based DRBG)
 

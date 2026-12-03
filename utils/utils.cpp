@@ -1,6 +1,8 @@
 #include <chrono>
 #include <fstream>
 #include <mutex>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "utils.h"
 #include "aes.h"
@@ -96,6 +98,36 @@ bool constant_time_equal(const Bytes& a, const Bytes& b) {
     uint8_t diff = 0;
     for (size_t i = 0; i < a.size(); i++) diff |= a[i] ^ b[i];
     return diff == 0;
+}
+
+// ===== private files =====
+
+static void write_with_mode_600(const std::string& path, const std::string& contents, int flags) {
+    int fd = open(path.c_str(), flags | O_WRONLY | O_CREAT, 0600);
+    if (fd < 0) throw std::runtime_error("could not write " + path);
+    // if the file already existed with looser permissions, open() doesn't change them, so fix them
+    fchmod(fd, 0600);
+    size_t done = 0;
+    while (done < contents.size()) {
+        ssize_t n = write(fd, contents.data() + done, contents.size() - done);
+        if (n <= 0) {
+            close(fd);
+            throw std::runtime_error("could not write " + path);
+        }
+        done += n;
+    }
+    close(fd);
+    // set it again by name too, some file systems (like the Windows drive in WSL)
+    // ignore fchmod on an open file but do respect chmod
+    chmod(path.c_str(), 0600);
+}
+
+void write_private_file(const std::string& path, const std::string& contents) {
+    write_with_mode_600(path, contents, O_TRUNC);
+}
+
+void append_private_file(const std::string& path, const std::string& contents) {
+    write_with_mode_600(path, contents, O_APPEND);
 }
 
 // ===== rng =====
